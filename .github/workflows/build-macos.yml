@@ -33,8 +33,10 @@ jobs:
       - name: Test Telegram CDN compatibility
         run: |
           python3 -m venv /tmp/tgsaver-cdn-tests
-          /tmp/tgsaver-cdn-tests/bin/pip install telethon==1.45.0
+          /tmp/tgsaver-cdn-tests/bin/pip install telethon==1.45.0 python-dotenv qrcode Pillow flask PySocks
           /tmp/tgsaver-cdn-tests/bin/python -m unittest discover -s tests -p test_cdn_sender.py -v
+          PYTHONPATH=src /tmp/tgsaver-cdn-tests/bin/python -m unittest discover -s tests -p test_interface_link.py -v
+          PYTHONPATH=src /tmp/tgsaver-cdn-tests/bin/python -m unittest discover -s tests -p test_reconnect.py -v
 
       - name: Package Mac zip
         env:

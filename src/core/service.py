@@ -198,6 +198,10 @@ class Job:
         return d
 
 
+class TelegramUnavailable(ConnectionError):
+    """Temporary loss of transport, not a failed download."""
+
+
 class DownloadService:
     def __init__(self) -> None:
         self.store = Store()
@@ -228,6 +232,7 @@ class DownloadService:
         self._qr_expires_at: float | None = None
         self._q: asyncio.Queue[str] | None = None
         self._worker_started = False
+        self._worker_tasks: set[asyncio.Task[None]] = set()
         self._paused = False
         self._pause_event: asyncio.Event | None = None
         self._active_job_id: str | None = None
@@ -240,6 +245,9 @@ class DownloadService:
         self._slot_cv: asyncio.Condition | None = None
         self._active_downloads = 0
         self._inflight: set[tuple[str, int]] = set()
+        self._running_jobs: set[str] = set()
+        self._connection_lock = asyncio.Lock()
+        self._retry_at = 0.0
         self._restore_active_queue()
         self._restore_jobs_from_history()
 
@@ -546,8 +554,9 @@ class DownloadService:
             self._slot_cv = asyncio.Condition()
             self._active_downloads = 0
             for _ in range(5):
-                asyncio.create_task(self._worker())
+                self._start_worker()
             self._worker_started = True
+            asyncio.create_task(self._queue_watchdog())
         # Продолжить сохранённую очередь
         with self._lock:
             to_run = [
@@ -565,20 +574,13 @@ class DownloadService:
     async def _keepalive(self) -> None:
         while True:
             try:
-                await asyncio.sleep(120)
+                await asyncio.sleep(120 if self._tg_connected else 15)
                 if self._auth_state != "ready" or not self._client:
                     self._tg_connected = False
                     if self._auth_state == "connecting":
                         self._tg_status = "reconnecting"
                     continue
-                if not self._client.is_connected():
-                    self._tg_status = "reconnecting"
-                    self._tg_connected = False
-                    await self._ensure_connected()
-                else:
-                    await self._client.get_me()
-                self._tg_connected = True
-                self._tg_status = "online"
+                await self._ensure_connected(probe=True)
                 self._proxy_error = None
             except asyncio.CancelledError:
                 raise
@@ -905,19 +907,24 @@ class DownloadService:
             return {"ok": False, "current": APP_VERSION, "error": "Release check unavailable", "newer": False}
 
     async def _reconnect_proxy(self) -> None:
+        async with self._connection_lock:
+            self._retry_at = 0.0
+            await self._replace_proxy_client()
+
+    async def _replace_proxy_client(self) -> None:
         self._tg_status = "reconnecting"
         self._tg_connected = False
         self._proxy_error = None
         try:
             if self._client:
                 try:
-                    await self._client.disconnect()
+                    await asyncio.wait_for(self._client.disconnect(), 5)
                 except Exception:
                     pass
             self._client = self._make_client()
-            await self._client.connect()
-            if await self._client.is_user_authorized():
-                me = await self._client.get_me()
+            await asyncio.wait_for(self._client.connect(), 25)
+            if await asyncio.wait_for(self._client.is_user_authorized(), 15):
+                me = await asyncio.wait_for(self._client.get_me(), 15)
                 self._account = f"{me.first_name} (@{me.username or '—'})"
                 self._auth_state = "ready"
                 self._tg_connected = True
@@ -1109,6 +1116,35 @@ class DownloadService:
         assert self._q is not None
         await self._q.put(job_id)
 
+    def _start_worker(self) -> None:
+        task = asyncio.create_task(self._worker())
+        self._worker_tasks.add(task)
+        task.add_done_callback(self._worker_finished)
+
+    def _worker_finished(self, task: asyncio.Task[None]) -> None:
+        self._worker_tasks.discard(task)
+        if task.cancelled():
+            self._log("queue worker cancelled; restarting")
+        elif task.exception() is not None:
+            self._log(f"queue worker failed: {type(task.exception()).__name__}; restarting")
+        else:
+            self._log("queue worker stopped; restarting")
+        if self._worker_started and self._auth_state == "ready":
+            self._start_worker()
+
+    async def _queue_watchdog(self) -> None:
+        """Recover queued jobs if the event-loop queue became empty unexpectedly."""
+        while True:
+            await asyncio.sleep(15)
+            if self._auth_state != "ready" or self._paused or self._q is None:
+                continue
+            with self._lock:
+                queued = [j.id for j in self._jobs.values() if j.status == "queued"]
+            if queued and self._q.empty() and self._active_downloads == 0:
+                self._log(f"queue watchdog: restoring {len(queued)} jobs")
+                for job_id in queued:
+                    self._q.put_nowait(job_id)
+
     async def _acquire_slot(self) -> None:
         assert self._slot_cv is not None
         async with self._slot_cv:
@@ -1127,37 +1163,102 @@ class DownloadService:
         assert self._q is not None
         while True:
             job_id = await self._q.get()
+            claimed = False
             try:
                 if self._pause_event:
                     await self._pause_event.wait()
                 with self._lock:
                     job = self._jobs.get(job_id)
-                if not job or job.status in ("cancelled", "paused", "skipped", "done"):
-                    continue
+                    if not job or job.status != "queued" or job_id in self._running_jobs:
+                        continue
+                    self._running_jobs.add(job_id)
+                    claimed = True
                 await self._acquire_slot()
                 try:
-                    await self._process(job_id)
+                    while job.status == "queued" and not job.cancel_requested:
+                        if self._pause_event:
+                            await self._pause_event.wait()
+                        if job.status != "queued" or job.cancel_requested:
+                            break
+                        if self._auth_state != "ready":
+                            await asyncio.sleep(2)
+                            continue
+                        try:
+                            await self._ensure_connected()
+                        except TelegramUnavailable:
+                            await asyncio.sleep(max(1, self._retry_at - time.monotonic()))
+                            continue
+                        await self._process(job_id)
+                        break
                 finally:
                     await self._release_slot()
+            except (Exception, asyncio.CancelledError) as exc:
+                # Telegram can raise CancelledError without cancelling the job.
+                # Never let that silently consume a queue item and a worker.
+                with self._lock:
+                    job = self._jobs.get(job_id)
+                    recover = bool(job and job.status in ("queued", "downloading")
+                                   and not job.cancel_requested)
+                    if recover:
+                        attempts = getattr(job, "_worker_interruptions", 0) + 1
+                        job._worker_interruptions = attempts  # type: ignore[attr-defined]
+                        if attempts <= 3:
+                            job.status = "queued"
+                            job.error = None
+                        else:
+                            job.status = "error"
+                            job.error = "Загрузка прерывалась несколько раз; повторите вручную"
+                        self._persist_job(job)
+                self._log(f"queue job interrupted: {type(exc).__name__}")
+                if recover and attempts <= 3:
+                    self._loop.call_later(min(30, 2 ** attempts), self._q.put_nowait, job_id)
+                raise
             finally:
+                if claimed:
+                    with self._lock:
+                        self._running_jobs.discard(job_id)
                 self._q.task_done()
 
-    async def _ensure_connected(self) -> None:
-        """После sleep/сети Telethon часто disconnected, а UI всё ещё ready."""
-        assert self._client is not None
-        if not self._client.is_connected():
-            self._tg_status = "reconnecting"
-            self._tg_connected = False
-            self._log("telegram reconnect…")
-            await self._client.connect()
-        if not await self._client.is_user_authorized():
-            self._auth_state = "qr"
-            self._account = None
-            self._tg_connected = False
-            self._tg_status = "offline"
-            raise RuntimeError("Сессия Telegram истекла — войди заново")
-        self._tg_connected = True
-        self._tg_status = "online"
+    async def _ensure_connected(self, *, probe: bool = False) -> None:
+        # Only one worker may reconnect. Other workers reuse its result.
+        async with self._connection_lock:
+            client = self._client
+            if client is None or self._auth_state != "ready":
+                raise RuntimeError("Требуется вход в Telegram")
+            if self._tg_connected and client.is_connected() and not probe:
+                return
+            if time.monotonic() < self._retry_at:
+                raise TelegramUnavailable("Ожидание повторного подключения")
+            try:
+                if not client.is_connected():
+                    self._tg_status = "reconnecting"
+                    self._tg_connected = False
+                    self._log("telegram reconnect…")
+                    await asyncio.wait_for(client.connect(), 25)
+                me = await asyncio.wait_for(client.get_me(), 15)
+            except (OSError, asyncio.TimeoutError, BufferError) as exc:
+                if client is not self._client:
+                    raise TelegramUnavailable("Подключение изменилось") from exc
+                self._tg_connected = False
+                self._tg_status = "offline"
+                self._log(f"telegram reconnect failed: {type(exc).__name__}")
+                try:
+                    await asyncio.wait_for(client.disconnect(), 5)
+                except Exception as cleanup:
+                    self._log(f"telegram disconnect: {type(cleanup).__name__}")
+                self._retry_at = time.monotonic() + (60 if getattr(exc, "code", None) == 429 else 15)
+                raise TelegramUnavailable("Нет связи с Telegram. Повторим автоматически") from exc
+            if client is not self._client:
+                raise TelegramUnavailable("Подключение изменилось")
+            if me is None:
+                self._auth_state = "qr"
+                self._account = None
+                self._tg_connected = False
+                self._tg_status = "offline"
+                raise TelegramUnavailable("Сессия Telegram истекла — войди заново")
+            self._retry_at = 0.0
+            self._tg_connected = True
+            self._tg_status = "online"
 
     async def _process(self, job_id: str) -> None:
         assert self._client
@@ -1178,7 +1279,6 @@ class DownloadService:
         )
 
         try:
-            await self._ensure_connected()
             entity = await self._client.get_entity(job.peer)
             title = (
                 getattr(entity, "title", None)
@@ -1311,8 +1411,10 @@ class DownloadService:
                             progress_callback=progress,
                         )
                     except asyncio.CancelledError:
-                        job.status = "cancelled"
-                        return
+                        if job.cancel_requested:
+                            job.status = "cancelled"
+                            return
+                        raise
 
                     if not path:
                         continue
@@ -1367,11 +1469,11 @@ class DownloadService:
                 try:
                     job._reconnected_once = True  # type: ignore[attr-defined]
                     self._log(f"retry after disconnect: {job.id}")
-                    await self._ensure_connected()
+                    self._tg_connected = False
                     job.status = "queued"
                     job.error = None
                     self._persist_job(job)
-                    await self._enqueue(job.id)
+                    self._loop.call_later(1, self._q.put_nowait, job.id)
                     return
                 except Exception as e2:  # noqa: BLE001
                     msg = str(e2)

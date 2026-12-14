@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import threading
 import subprocess
+from interface_link import follow_service
 import sys
 import time
 import urllib.request
@@ -372,7 +374,10 @@ def main() -> None:
     js_api.window = window
     _log_window("window created")
 
+    stopped = threading.Event()
+
     def on_closing() -> bool:
+        stopped.set()
         # Закрытие завершает процесс окна. Следующий клик по иконке
         # запускает его заново и показывает экран. Прятать окно нельзя:
         # Dock-иконка остаётся, а macOS не вызывает show() сама.
@@ -392,6 +397,8 @@ def main() -> None:
         except Exception as e:
             _log_window(f"callAfter: {e}")
             _on_main()
+
+        follow_service(window, SUPPORT / ".api_port", port, stopped)
 
     webview.start(func=on_started)
 

@@ -526,9 +526,19 @@ function esc(s) {
     .replaceAll('"', "&quot;");
 }
 
+let polling = false;
+let unavailableSince = null;
 async function tick() {
+  if (polling) return;
+  polling = true;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 5000);
+  let received = false;
   try {
-    const state = await api("/state");
+    const state = await api("/state", {signal: controller.signal, cache: "no-store"});
+    if (!state || typeof state.ready !== "boolean") throw Error("Invalid service response");
+    received = true;
+    unavailableSince = null;
     showLogin(state);
     if ($("#autoUpdates")) $("#autoUpdates").checked = state.settings?.updates_auto !== false;
     if (appVersionEl && state.version) appVersionEl.textContent = `v${state.version}`;
@@ -602,7 +612,18 @@ async function tick() {
       }
     }
   } catch (e) {
-    console.error(e);
+    if (!received) {
+      unavailableSince ??= Date.now();
+      const el = $("#tgStatus");
+      if (el && (Date.now() - unavailableSince >= 1500 || controller.signal.aborted)) {
+        el.textContent = t("tg.serviceLost");
+        el.className = "tg-status reconnecting";
+        lastTg = "";
+      }
+    } else console.error(e);
+  } finally {
+    clearTimeout(timeout);
+    polling = false;
   }
 }
 

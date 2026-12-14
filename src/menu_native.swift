@@ -55,6 +55,7 @@ func apiGet(_ base: String, _ path: String) -> [String: Any]? {
     guard let url = URL(string: base + path) else { return nil }
     var req = URLRequest(url: url, timeoutInterval: 2)
     req.httpMethod = "GET"
+    req.cachePolicy = .reloadIgnoringLocalCacheData
     let sem = DispatchSemaphore(value: 0)
     var result: [String: Any]?
     URLSession.shared.dataTask(with: req) { data, _, _ in
@@ -182,7 +183,19 @@ final class MenuApp: NSObject, NSApplicationDelegate {
     }
 
     @objc func tick() {
-        guard let st = apiGet(base, "/api/state") else { return }
+        if let text = try? String(contentsOf: support.appendingPathComponent(".api_port"), encoding: .utf8),
+           let next = Int(text.trimmingCharacters(in: .whitespacesAndNewlines)),
+           (1024...65535).contains(next), next != port {
+            let url = "http://127.0.0.1:\(next)"
+            guard let health = apiGet(url, "/api/health"),
+                  health["service"] as? String == "tg-oxyfire-saver",
+                  health["ok"] as? Bool == true else { return }
+            port = next
+        }
+        guard let st = apiGet(base, "/api/state") else {
+            statusItem.button?.title = "…"
+            return
+        }
         let paused = st["paused"] as? Bool ?? false
         pauseItem.title = paused ? "Продолжить очередь" : "Пауза очереди"
         let stats = st["stats"] as? [String: Any] ?? [:]

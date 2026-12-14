@@ -175,6 +175,6 @@ def create_app(service) -> Flask:
 
     @app.get("/api/health")
     def health():
-        return jsonify({"ok": True})
+        return jsonify({"ok": True, "service": "tg-oxyfire-saver"})
 
     return app
