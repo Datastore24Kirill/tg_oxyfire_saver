@@ -11,6 +11,8 @@ class ReconnectTests(unittest.IsolatedAsyncioTestCase):
         s._connection_lock = asyncio.Lock()
         s._tg_connected = False
         s._retry_at = 0
+        s._connection_failures = 0
+        s._refresh_watchers = False
         s._log = Mock()
         self.c = s._client = Mock()
         self.c.is_connected.return_value = False
@@ -70,3 +72,25 @@ class ReconnectTests(unittest.IsolatedAsyncioTestCase):
         finally:
             worker.cancel()
             await asyncio.gather(worker, return_exceptions=True)
+
+    async def test_stale_client_replaced_once_and_watchers_restored(self):
+        s = self.s
+        self.c.connect.side_effect = asyncio.TimeoutError()
+        fresh = Mock()
+        fresh.is_connected.return_value = False
+        fresh.connect = AsyncMock(side_effect=lambda: setattr(fresh.is_connected, 'return_value', True))
+        fresh.get_me = AsyncMock(return_value=object())
+        s._make_client = Mock(return_value=fresh)
+        s._setup_watchers = AsyncMock()
+        for _ in range(2):
+            s._retry_at = 0
+            with self.assertRaises(TelegramUnavailable):
+                await s._ensure_connected()
+        s._make_client.assert_called_once()
+        s._setup_watchers.assert_not_awaited()
+        s._retry_at = 0
+        await asyncio.gather(*(s._ensure_connected() for _ in range(5)))
+        fresh.connect.assert_awaited_once()
+        s._setup_watchers.assert_awaited_once()
+        self.assertEqual(s._tg_status, 'online')
+        self.assertEqual(s._connection_failures, 0)

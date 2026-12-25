@@ -247,6 +247,8 @@ class DownloadService:
         self._inflight: set[tuple[str, int]] = set()
         self._running_jobs: set[str] = set()
         self._connection_lock = asyncio.Lock()
+        self._connection_failures = 0
+        self._refresh_watchers = False
         self._retry_at = 0.0
         self._restore_active_queue()
         self._restore_jobs_from_history()
@@ -909,6 +911,7 @@ class DownloadService:
     async def _reconnect_proxy(self) -> None:
         async with self._connection_lock:
             self._retry_at = 0.0
+            self._connection_failures = 0
             await self._replace_proxy_client()
 
     async def _replace_proxy_client(self) -> None:
@@ -1241,11 +1244,24 @@ class DownloadService:
                     raise TelegramUnavailable("Подключение изменилось") from exc
                 self._tg_connected = False
                 self._tg_status = "offline"
+                self._connection_failures += 1
                 self._log(f"telegram reconnect failed: {type(exc).__name__}")
                 try:
                     await asyncio.wait_for(client.disconnect(), 5)
                 except Exception as cleanup:
                     self._log(f"telegram disconnect: {type(cleanup).__name__}")
+                else:
+                    # Only reopen the session after Telethon has released it.
+                    if (self._connection_failures >= 2 and self._client is client
+                            and self._auth_state == "ready" and not client.is_connected()):
+                        try:
+                            self._client = self._make_client()
+                        except Exception as error:
+                            self._log(f"telegram client reset failed: {type(error).__name__}")
+                        else:
+                            self._connection_failures = 0
+                            self._refresh_watchers = True
+                            self._log("telegram client recreated after repeated connection failures")
                 self._retry_at = time.monotonic() + (60 if getattr(exc, "code", None) == 429 else 15)
                 raise TelegramUnavailable("Нет связи с Telegram. Повторим автоматически") from exc
             if client is not self._client:
@@ -1256,6 +1272,10 @@ class DownloadService:
                 self._tg_connected = False
                 self._tg_status = "offline"
                 raise TelegramUnavailable("Сессия Telegram истекла — войди заново")
+            self._connection_failures = 0
+            if self._refresh_watchers:
+                await self._setup_watchers()
+                self._refresh_watchers = False
             self._retry_at = 0.0
             self._tg_connected = True
             self._tg_status = "online"
