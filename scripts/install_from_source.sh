@@ -73,7 +73,7 @@ elif [[ -d "$APP_DEST" ]]; then
 fi
 if command -v swiftc >/dev/null 2>&1 && [[ -f "$SUPPORT/menu_native.swift" ]] && [[ -n "$MENU_APP" ]] && [[ -d "$MENU_APP" ]]; then
   echo "Compiling menu bar helper…"
-  swiftc -O -framework Cocoa -o "$MENU_APP/Contents/MacOS/TGOxyfireMenu" "$SUPPORT/menu_native.swift" || true
+  swiftc -target "$(uname -m)-apple-macosx12.0" -O -framework Cocoa -o "$MENU_APP/Contents/MacOS/TGOxyfireMenu" "$SUPPORT/menu_native.swift" || true
   codesign --force --sign - "$MENU_APP/Contents/MacOS/TGOxyfireMenu" 2>/dev/null || true
   codesign --force --deep --sign - "$MENU_APP" 2>/dev/null || true
 fi

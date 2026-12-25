@@ -25,7 +25,7 @@ else
   AUTH=()
   if [[ -n "${GH_TOKEN:-}" ]]; then AUTH=(-H "Authorization: Bearer $GH_TOKEN"); fi
   ASSET_URL="$(
-    curl -fsSL "${AUTH[@]}" "https://api.github.com/repos/Datastore24Kirill/tg_oxyfire_saver/releases?per_page=20" \
+    curl -fsSL ${AUTH[@]+"${AUTH[@]}"} "https://api.github.com/repos/Datastore24Kirill/tg_oxyfire_saver/releases?per_page=20" \
       | python3 -c '
 import json, os, sys
 cur = os.environ.get("CURRENT", "")
@@ -60,7 +60,7 @@ LAUNCHER_SRC="$ROOT/scripts/macos_main_launcher.swift"
 LAUNCHER_BIN="$WORK/dist/$APP_NAME/Contents/MacOS/TG Oxyfire Saver"
 if [[ -f "$LAUNCHER_SRC" ]] && command -v swiftc >/dev/null 2>&1; then
   mkdir -p "$(dirname "$LAUNCHER_BIN")"
-  swiftc -O -o "$LAUNCHER_BIN" "$LAUNCHER_SRC"
+  swiftc -target "$(uname -m)-apple-macosx12.0" -O -o "$LAUNCHER_BIN" "$LAUNCHER_SRC"
   rm -f "$WORK/dist/$APP_NAME/Contents/MacOS/TG Video Saver"
   /usr/libexec/PlistBuddy -c "Set :CFBundleExecutable TG Oxyfire Saver" \
     "$WORK/dist/$APP_NAME/Contents/Info.plist" 2>/dev/null || \
@@ -93,7 +93,7 @@ if [[ -f "$SWIFT" ]]; then
 fi
 MENU="$WORK/dist/$APP_NAME/Contents/Helpers/TGOxyfireMenu.app"
 if command -v swiftc >/dev/null 2>&1 && [[ -d "$MENU" ]] && [[ -f "$SWIFT" ]]; then
-  swiftc -O -framework Cocoa -o "$MENU/Contents/MacOS/TGOxyfireMenu" "$SWIFT"
+  swiftc -target "$(uname -m)-apple-macosx12.0" -O -framework Cocoa -o "$MENU/Contents/MacOS/TGOxyfireMenu" "$SWIFT"
   codesign --force --sign - "$MENU/Contents/MacOS/TGOxyfireMenu" >/dev/null 2>&1 || true
   codesign --force --deep --sign - "$MENU" >/dev/null 2>&1 || true
 fi
